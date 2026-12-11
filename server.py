@@ -13656,8 +13656,6 @@ async def create_transaction_request(
             logger.error(f"tx-processed notify failed: {_e}")
 
         # Send notifications
-        import asyncio
-
         if destination_type == "vendor" and vendor_id:
             amt_display = (
                 f"{base_amount:,.2f} {base_currency}"
