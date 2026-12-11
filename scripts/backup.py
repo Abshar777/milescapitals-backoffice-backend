@@ -80,10 +80,19 @@ def _r2_client():
 
 async def export_collection(db, name: str, run_dir: Path) -> int:
     """Dump a single collection to a JSON file; return the doc count."""
-    docs = await db[name].find().to_list(None)
-    json_str = json.dumps(docs, default=_serialize, ensure_ascii=False, indent=2)
-    (run_dir / f"{name}.json").write_text(json_str, encoding="utf-8")
-    return len(docs)
+    # Stream one document at a time into a JSON array. Loading the whole collection
+    # and dumping it as one indented string held several copies of it in memory at
+    # once, which pushed the API process past pm2's memory limit every hour. The
+    # file is still a plain JSON array of documents, just without indentation.
+    count = 0
+    with open(run_dir / f"{name}.json", "w", encoding="utf-8") as fh:
+        fh.write("[")
+        async for doc in db[name].find().batch_size(500):
+            fh.write(",\n" if count else "\n")
+            fh.write(json.dumps(doc, default=_serialize, ensure_ascii=False))
+            count += 1
+        fh.write("\n]\n")
+    return count
 
 
 def _make_zip(run_dir: Path, run_name: str, zip_path: Path):
