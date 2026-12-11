@@ -235,7 +235,10 @@ async def send_user_message(
         file_content = await attachment.read()
         if len(file_content) > 10 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="File size exceeds 10MB limit")
-        attachment_url = upload_to_r2(
+        # boto3 is synchronous: run it in a worker thread so the upload does not
+        # freeze the event loop (every other request and all websockets) meanwhile.
+        attachment_url = await asyncio.to_thread(
+            upload_to_r2,
             file_content,
             attachment.filename,
             attachment.content_type or "application/octet-stream",
@@ -788,7 +791,8 @@ async def send_channel_message(
         max_size = 100 * 1024 * 1024 if ct.startswith("video/") else 20 * 1024 * 1024
         if len(file_content) > max_size:
             raise HTTPException(status_code=400, detail=f"{f.filename} exceeds size limit")
-        url = upload_to_r2(file_content, f.filename, ct, "channel-media")
+        # Off the event loop - see send_user_message.
+        url = await asyncio.to_thread(upload_to_r2, file_content, f.filename, ct, "channel-media")
         attachments.append({
             "filename": f.filename,
             "content_type": ct,
@@ -1019,7 +1023,8 @@ async def send_thread_reply(
         max_size = 100 * 1024 * 1024 if ct.startswith("video/") else 20 * 1024 * 1024
         if len(file_content) > max_size:
             raise HTTPException(status_code=400, detail=f"{f.filename} exceeds size limit")
-        url = upload_to_r2(file_content, f.filename, ct, "channel-media")
+        # Off the event loop - see send_user_message.
+        url = await asyncio.to_thread(upload_to_r2, file_content, f.filename, ct, "channel-media")
         attachments.append({
             "filename": f.filename,
             "content_type": ct,
