@@ -1561,7 +1561,7 @@ async def register(user_data: UserCreate, _admin: dict = Depends(require_admin))
     user_doc = {
         "user_id": user_id,
         "email": user_data.email,
-        "password_hash": hash_password(user_data.password),
+        "password_hash": await asyncio.to_thread(hash_password, user_data.password),
         "name": user_data.name,
         "role": user_data.role,
         "picture": None,
@@ -1604,7 +1604,7 @@ async def login(credentials: UserLogin, request: Request):
         )
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    if not verify_password(credentials.password, user.get("password_hash", "")):
+    if not await asyncio.to_thread(verify_password, credentials.password, user.get("password_hash", "")):
         # Log failed login attempt
         await create_log(
             log_type="auth",
@@ -2032,10 +2032,10 @@ async def change_password(
     if not user_doc:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if not verify_password(current_password, user_doc.get("password_hash", "")):
+    if not await asyncio.to_thread(verify_password, current_password, user_doc.get("password_hash", "")):
         raise HTTPException(status_code=401, detail="Current password is incorrect")
 
-    new_hash = hash_password(new_password)
+    new_hash = await asyncio.to_thread(hash_password, new_password)
     await db.users.update_one(
         {"user_id": user["user_id"]},
         {
@@ -2265,7 +2265,7 @@ async def reset_password(data: dict = Body(...)):
         )
 
     # Reset password
-    new_hash = hash_password(new_password)
+    new_hash = await asyncio.to_thread(hash_password, new_password)
     await db.users.update_one(
         {"user_id": reset_record["user_id"]},
         {
@@ -2447,7 +2447,7 @@ async def create_user(
     user_doc = {
         "user_id": user_id,
         "email": user_data.email,
-        "password_hash": hash_password(user_data.password),
+        "password_hash": await asyncio.to_thread(hash_password, user_data.password),
         "name": user_data.name,
         "role": user_data.role,
         "picture": None,
@@ -3069,7 +3069,7 @@ async def bulk_upload_clients(
     import io
 
     content = await file.read()
-    wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True)
+    wb = await asyncio.to_thread(openpyxl.load_workbook, io.BytesIO(content), read_only=True)
     ws = wb.active
 
     rows = list(ws.iter_rows(values_only=True))
@@ -4755,14 +4755,18 @@ async def send_dealing_pnl_email(
 
         msg.attach(MIMEText(html, "html"))
 
-        with smtplib.SMTP(
-            settings.get("smtp_host", "smtp.gmail.com"), settings.get("smtp_port", 587)
-        ) as server:
-            server.starttls()
-            server.login(
-                settings.get("smtp_user", ""), settings.get("smtp_password", "")
-            )
-            server.sendmail(msg["From"], director_emails, msg.as_string())
+        def _send_sync():
+            with smtplib.SMTP(
+                settings.get("smtp_host", "smtp.gmail.com"), settings.get("smtp_port", 587)
+            ) as server:
+                server.starttls()
+                server.login(
+                    settings.get("smtp_user", ""), settings.get("smtp_password", "")
+                )
+                server.sendmail(msg["From"], director_emails, msg.as_string())
+
+        # smtplib is synchronous - keep it off the event loop.
+        await asyncio.to_thread(_send_sync)
 
         # Log the email
         await db.logs.insert_one(
@@ -7760,7 +7764,7 @@ async def create_vendor(
     user_doc = {
         "user_id": user_id,
         "email": vendor_data.email,
-        "password_hash": hash_password(vendor_data.password),
+        "password_hash": await asyncio.to_thread(hash_password, vendor_data.password),
         "name": vendor_data.vendor_name,
         "role": UserRole.VENDOR,
         "vendor_id": vendor_id,  # Link to vendor
@@ -8464,7 +8468,7 @@ async def vendor_export_excel(
         ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 30)
 
     buf = BytesIO()
-    wb.save(buf)
+    await asyncio.to_thread(wb.save, buf)
     buf.seek(0)
     return StreamingResponse(
         buf,
@@ -8628,7 +8632,7 @@ async def vendor_export_pdf(
         )
     )
 
-    doc.build(elements)
+    await asyncio.to_thread(doc.build, elements)
     buf.seek(0)
     return StreamingResponse(
         buf,
@@ -8815,7 +8819,7 @@ async def vendor_upload_proof(
     for img in (proof_images or []):
         if img and img.filename:
             content = await img.read()
-            url = upload_to_r2(content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
+            url = await asyncio.to_thread(upload_to_r2, content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
             uploaded_urls.append(url)
     if not uploaded_urls:
         raise HTTPException(status_code=400, detail="No valid images provided")
@@ -8881,7 +8885,7 @@ async def vendor_complete_withdrawal(
     for img in (proof_images or []):
         if img and img.filename:
             content = await img.read()
-            url = upload_to_r2(content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
+            url = await asyncio.to_thread(upload_to_r2, content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
             uploaded_urls.append(url)
     if not uploaded_urls:
         raise HTTPException(status_code=400, detail="No valid proof images provided")
@@ -9015,7 +9019,8 @@ async def vendor_approve_loan_transaction(
 
     # Handle proof image upload
     content = await proof_image.read()
-    proof_image_url = upload_to_r2(
+    proof_image_url = await asyncio.to_thread(
+        upload_to_r2,
         content,
         proof_image.filename or "proof.png",
         proof_image.content_type or "image/png",
@@ -10093,6 +10098,25 @@ async def get_pending_transactions(
 # UNIFIED PENDING APPROVALS ENDPOINTS
 # ============================================================================
 
+@api_router.get("/pending-approvals/counts")
+async def get_pending_approval_counts(user: dict = Depends(require_permission(Modules.TRANSACTIONS, Actions.VIEW))):
+    """Counts only, for the sidebar badge that polls every 30s. /pending-approvals/all
+    loads every pending document (plus a lookup per row) just so the caller can read
+    .counts - far too heavy for a poll. Capped at 500 to match what /all reports."""
+    ie, loans, reps, psp = await asyncio.gather(
+        db.income_expenses.count_documents({"status": "pending"}, limit=500),
+        db.loans.count_documents({"status": "pending_approval"}, limit=500),
+        db.loan_repayments.count_documents({"status": "pending_approval"}, limit=500),
+        db.psp_settlements.count_documents({"status": PSPSettlementStatus.PENDING}, limit=500),
+    )
+    return {"counts": {
+        "income_expenses": ie,
+        "loans": loans,
+        "loan_repayments": reps,
+        "psp_settlements": psp,
+    }}
+
+
 @api_router.get("/pending-approvals/all")
 async def get_all_pending_approvals(user: dict = Depends(require_permission(Modules.TRANSACTIONS, Actions.VIEW))):
     """Get all pending items across all modules for the Accountant Dashboard"""
@@ -10983,7 +11007,7 @@ async def download_bulk_template(
         ns.append(["CRM Reference", "No", "Optional CRM reference"])
         ns.append(["Description", "No", "Optional description"])
         buf = io.BytesIO()
-        wb.save(buf)
+        await asyncio.to_thread(wb.save, buf)
         buf.seek(0)
         from starlette.responses import StreamingResponse
 
@@ -11042,9 +11066,9 @@ async def bulk_validate_transactions(
 
     try:
         if filename.endswith(".xlsx") or filename.endswith(".xls"):
-            df = pd.read_excel(io.BytesIO(content), sheet_name=0)
+            df = await asyncio.to_thread(pd.read_excel, io.BytesIO(content), sheet_name=0)
         elif filename.endswith(".csv"):
-            df = pd.read_csv(io.BytesIO(content))
+            df = await asyncio.to_thread(pd.read_csv, io.BytesIO(content))
         else:
             raise HTTPException(
                 status_code=400,
@@ -11526,7 +11550,7 @@ async def create_transaction(
     for img in (proof_images or []):
         if img and img.filename:
             content = await img.read()
-            url = upload_to_r2(content, img.filename, img.content_type or "application/octet-stream", "proofs")
+            url = await asyncio.to_thread(upload_to_r2, content, img.filename, img.content_type or "application/octet-stream", "proofs")
             proof_image_urls.append(url)
     try:
         return await _create_transaction_impl(
@@ -13071,7 +13095,7 @@ async def upload_transaction_proof(
     for img in (proof_images or []):
         if img and img.filename:
             content = await img.read()
-            url = upload_to_r2(content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
+            url = await asyncio.to_thread(upload_to_r2, content, img.filename or "proof.png", img.content_type or "image/png", "proofs")
             uploaded_urls.append(url)
 
     if not uploaded_urls:
@@ -13398,7 +13422,7 @@ async def create_transaction_request(
     for img in (proof_images or []):
         if img and img.filename:
             content = await img.read()
-            url = upload_to_r2(content, img.filename, img.content_type or "application/octet-stream", "proofs")
+            url = await asyncio.to_thread(upload_to_r2, content, img.filename, img.content_type or "application/octet-stream", "proofs")
             proof_urls.append(url)
     proof_url = proof_urls[0] if proof_urls else None
 
@@ -14641,7 +14665,7 @@ async def get_ie_import_template_route(
 
     # Save to BytesIO
     output = BytesIO()
-    wb.save(output)
+    await asyncio.to_thread(wb.save, output)
     output.seek(0)
 
     return StreamingResponse(
@@ -14677,7 +14701,7 @@ async def bulk_import_ie_entries_route(
     # Read Excel file
     contents = await file.read()
     try:
-        wb = openpyxl.load_workbook(BytesIO(contents))
+        wb = await asyncio.to_thread(openpyxl.load_workbook, BytesIO(contents))
         ws = wb.active
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid Excel file: {str(e)}")
@@ -15470,7 +15494,8 @@ async def vendor_upload_ie_proof(
         raise HTTPException(status_code=403, detail="Not authorized for this entry")
 
     contents = await proof_image.read()
-    proof_url = upload_to_r2(
+    proof_url = await asyncio.to_thread(
+        upload_to_r2,
         contents,
         proof_image.filename or "proof.png",
         proof_image.content_type or "image/png",
@@ -15503,7 +15528,8 @@ async def upload_ie_invoice(
         raise HTTPException(status_code=404, detail="Entry not found")
 
     contents = await invoice_file.read()
-    invoice_url = upload_to_r2(
+    invoice_url = await asyncio.to_thread(
+        upload_to_r2,
         contents,
         invoice_file.filename or "invoice.pdf",
         invoice_file.content_type or "application/pdf",
@@ -16927,7 +16953,8 @@ async def upload_loan_attachments(
                 status_code=400, detail=f"File {file.filename} exceeds 10MB limit"
             )
 
-        url = upload_to_r2(
+        url = await asyncio.to_thread(
+            upload_to_r2,
             content,
             file.filename,
             file.content_type or "application/octet-stream",
@@ -17545,7 +17572,7 @@ async def export_loans_excel(
         ws.column_dimensions[col[0].column_letter].width = min(max_length + 2, 30)
 
     output = BytesIO()
-    wb.save(output)
+    await asyncio.to_thread(wb.save, output)
     output.seek(0)
 
     from fastapi.responses import StreamingResponse
@@ -17685,7 +17712,7 @@ async def export_loans_pdf(
     )
     elements.append(table)
 
-    doc.build(elements)
+    await asyncio.to_thread(doc.build, elements)
     buffer.seek(0)
 
     from fastapi.responses import StreamingResponse
@@ -20290,7 +20317,7 @@ async def upload_bank_statement(
                 parsed_rows.append(dict(row))
         elif filename.endswith((".xlsx", ".xls")):
             # Parse Excel
-            wb = load_workbook(filename=io.BytesIO(content), read_only=True)
+            wb = await asyncio.to_thread(load_workbook, filename=io.BytesIO(content), read_only=True)
             ws = wb.active
             headers = [cell.value for cell in ws[1]]
             for row in ws.iter_rows(min_row=2, values_only=True):
@@ -22927,7 +22954,7 @@ async def export_reconciliation_audit_trail(
             )
         )
 
-        doc.build(elements)
+        await asyncio.to_thread(doc.build, elements)
         buffer.seek(0)
 
         return Response(
@@ -23000,7 +23027,7 @@ async def export_reconciliation_audit_trail(
             ws.column_dimensions[col[0].column_letter].width = min(max_length + 2, 30)
 
         buffer = BytesIO()
-        wb.save(buffer)
+        await asyncio.to_thread(wb.save, buffer)
         buffer.seek(0)
 
         return Response(
@@ -28769,7 +28796,7 @@ async def invoice_pdf(
     from fastapi.responses import Response
 
     doc = await _billing_doc_or_404("invoice", invoice_id)
-    pdf_bytes = _build_billing_pdf(doc, "invoice", await _billing_settings())
+    pdf_bytes = await asyncio.to_thread(_build_billing_pdf, doc, "invoice", await _billing_settings())
     name = doc.get("invoice_number") or invoice_id
     return Response(
         content=pdf_bytes,
@@ -28786,7 +28813,7 @@ async def quotation_pdf(
     from fastapi.responses import Response
 
     doc = await _billing_doc_or_404("quotation", quotation_id)
-    pdf_bytes = _build_billing_pdf(doc, "quotation", await _billing_settings())
+    pdf_bytes = await asyncio.to_thread(_build_billing_pdf, doc, "quotation", await _billing_settings())
     name = doc.get("quotation_number") or quotation_id
     return Response(
         content=pdf_bytes,
@@ -28884,7 +28911,7 @@ async def _send_billing_document(
         )
 
     smtp = await _billing_smtp()
-    pdf_bytes = _build_billing_pdf(doc, kind, settings)
+    pdf_bytes = await asyncio.to_thread(_build_billing_pdf, doc, kind, settings)
     subject = payload.subject or f"{kind.title()} {number} from {settings['company_name']}"
     html = _billing_email_html(doc, kind, settings, payload.message or "")
 
